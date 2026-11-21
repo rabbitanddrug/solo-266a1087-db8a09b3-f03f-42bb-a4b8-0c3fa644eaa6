@@ -74,10 +74,13 @@
           let data = {};
           try { data = JSON.parse(text); } catch (e) { data = {}; }
           if (!response.ok || data.ok === false) {
-            throw new Error(
+            const error = new Error(
               [data.error || ("请求失败（" + response.status + "）")]
                 .concat(data.details || []).join("\n")
             );
+            error.status = response.status;
+            error.data = data;
+            throw error;
           }
           return data;
         });
@@ -86,6 +89,18 @@
 
   function fail(error) {
     window.alert(error.message || String(error));
+  }
+
+  function showNotice(message) {
+    const banner = document.getElementById("app-notice");
+    if (!banner) return;
+    if (message) {
+      banner.textContent = message;
+      banner.hidden = false;
+    } else {
+      banner.textContent = "";
+      banner.hidden = true;
+    }
   }
 
   function draftMatchesState() {
@@ -396,8 +411,27 @@
     const clear = document.getElementById("clear-decision");
     if (clear) {
       clear.addEventListener("click", function () {
-        request("/api/jobs/" + jobId + "/decisions/" + box.box_id, { method: "DELETE" })
-          .then(applyState).catch(fail);
+        // The token identifies the exact decision write this window rendered:
+        // the server only undoes when the stored token still matches, so a
+        // decision replaced by another window can never be deleted from here.
+        const decision = box.decision || {};
+        request("/api/jobs/" + jobId + "/decisions/" + box.box_id, {
+          method: "DELETE",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ token: decision.token || "" }),
+        })
+          .then(applyState)
+          .catch(function (error) {
+            const data = error.data || {};
+            if (error.status === 409 && data.boxes) {
+              // A newer decision from another window won: adopt the saved
+              // state (pending count, three-column preview, download status)
+              // and ask the clerk to verify instead of silently deleting it.
+              applyState(data);
+            } else {
+              fail(error);
+            }
+          });
       });
     }
   }
@@ -407,7 +441,18 @@
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify(payload),
-    }).then(applyState).catch(fail);
+    })
+      .then(applyState)
+      .catch(function (error) {
+        const data = error.data || {};
+        if (error.status === 409 && data.boxes) {
+          // Grid invalid or the box was auto-placed: reconcile with the saved
+          // layout/decisions rather than leaving a stale view.
+          applyState(data);
+        } else {
+          fail(error);
+        }
+      });
   }
 
   // ------------------------------------------------------------- state sync
@@ -418,6 +463,8 @@
     render();
     renderInspector();
     updatePreview();
+    if (next && next.notice) showNotice(next.notice);
+    else showNotice(null);
   }
 
   function updatePreview() {

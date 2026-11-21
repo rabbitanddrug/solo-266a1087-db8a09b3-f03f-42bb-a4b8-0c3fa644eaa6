@@ -34,12 +34,16 @@ CREATE INDEX IF NOT EXISTS idx_lines_job ON lines(job_id);
 -- intersected the box when the decision was made.  After any line edit the
 -- list is recomputed: an unchanged list means the intersecting cells and all
 -- of their boundaries are unchanged, so the decision can be reused.
+-- `token` identifies one concrete write of a decision.  Every write gets a
+-- fresh token (even when the content is unchanged) so an undo carrying an old
+-- token can be rejected instead of deleting a decision made by another window.
 CREATE TABLE IF NOT EXISTS decisions (
     job_id       INTEGER NOT NULL REFERENCES jobs(id) ON DELETE CASCADE,
     box_id       INTEGER NOT NULL REFERENCES boxes(id) ON DELETE CASCADE,
     kind         TEXT    NOT NULL CHECK (kind IN ('cell','exclude')),
     target_cell  TEXT    NOT NULL DEFAULT '',
     overlap_cells TEXT   NOT NULL DEFAULT '[]',
+    token        TEXT    NOT NULL DEFAULT '',
     created_at   TEXT    NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now')),
     PRIMARY KEY (job_id, box_id)
 );

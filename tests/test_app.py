@@ -60,6 +60,31 @@ class AppTestCase(unittest.TestCase):
     def box_id(self, state, ref):
         return next(item["box_id"] for item in state["boxes"] if item["box_ref"] == ref)
 
+    def decision_token(self, job_id, box_id):
+        record = self.app_config_db().execute(
+            "SELECT token FROM decisions WHERE job_id = ? AND box_id = ?",
+            (job_id, box_id),
+        ).fetchone()
+        return record[0] if record else None
+
+    def app_config_db(self):
+        import sqlite3
+        connection = sqlite3.connect(self.db_path)
+        connection.row_factory = sqlite3.Row
+        return connection
+
+    def decide(self, job_id, box_id, kind="exclude", target_cell=None):
+        body = {"box_id": box_id, "kind": kind}
+        if target_cell is not None:
+            body["target_cell"] = target_cell
+        return self.client.post(
+            f"/api/jobs/{job_id}/decisions", json=body)
+
+    def undo(self, job_id, box_id, token):
+        return self.client.delete(
+            f"/api/jobs/{job_id}/decisions/{box_id}",
+            json={"token": token})
+
 
 class UploadTests(AppTestCase):
     def test_upload_creates_job_and_redirects(self):
@@ -191,13 +216,168 @@ class DecisionTests(AppTestCase):
 
     def test_clear_decision_returns_to_pending(self):
         box = self.box_id(self.current, "7")
-        self.client.post(f"/api/jobs/{self.job}/decisions",
-                         json={"box_id": box, "kind": "exclude"})
-        response = self.client.delete(f"/api/jobs/{self.job}/decisions/{box}")
+        self.decide(self.job, box, kind="exclude")
+        token = self.decision_token(self.job, box)
+        self.assertTrue(token)
+        response = self.undo(self.job, box, token)
         self.assertEqual(response.status_code, 200)
         item = next(entry for entry in response.get_json()["boxes"]
                     if entry["box_id"] == box)
         self.assertEqual(item["status"], "pending")
+        self.assertIsNone(self.decision_token(self.job, box))
+
+    def test_undo_requires_token(self):
+        box = self.box_id(self.current, "7")
+        self.decide(self.job, box, kind="exclude")
+        response = self.client.delete(
+            f"/api/jobs/{self.job}/decisions/{box}")
+        self.assertEqual(response.status_code, 400)
+        self.assertFalse(response.get_json()["ok"])
+        # The unlabelled undo must not have touched the stored decision.
+        self.assertIsNotNone(self.decision_token(self.job, box))
+
+    def test_stale_window_undo_keeps_newer_decision(self):
+        """Window A's new decision must survive an undo from a stale window B,
+        even when both decisions have identical content."""
+        box6 = self.box_id(self.current, "6")
+        box7 = self.box_id(self.current, "7")
+        self.decide(self.job, box6, kind="cell", target_cell="100|0|200|100")
+        # Window B loads, sees the first decision on box 7 and remembers it.
+        self.decide(self.job, box7, kind="exclude")
+        stale_token = self.decision_token(self.job, box7)
+
+        # Window A re-decides with the same content: a new write, new token.
+        self.decide(self.job, box7, kind="exclude")
+        new_token = self.decision_token(self.job, box7)
+        self.assertNotEqual(stale_token, new_token)
+
+        # Window B clicks "撤销人工决定" with the token it saw.
+        response = self.undo(self.job, box7, stale_token)
+        self.assertEqual(response.status_code, 409)
+        data = response.get_json()
+        self.assertFalse(data["ok"])
+        self.assertIn("替换", data["error"])
+        # The new decision is preserved: no pending box, still exportable.
+        self.assertEqual(self.decision_token(self.job, box7), new_token)
+        item = next(entry for entry in data["boxes"] if entry["box_id"] == box7)
+        self.assertEqual(item["status"], "excluded")
+        self.assertEqual(data["pending"], 0)
+        self.assertTrue(data["can_export"])
+        self.assertTrue(data["notice"])
+        # The conflict payload is a full saved-state snapshot so the page can
+        # reconcile the pending count, three-column preview and download flag.
+        self.assertEqual(data["horizontal"], [0, 100, 200])
+        self.assertEqual(data["vertical"], [0, 100, 200, 300])
+        self.assertTrue(data["rows"])
+        self.assertEqual(sum(data["status_counts"].values()),
+                         len(data["boxes"]))
+        self.assertEqual(data["status_counts"].get("excluded"), 1)
+
+    def test_undo_with_current_token_succeeds_after_conflict(self):
+        """After the conflict response refreshes window B, undoing the token
+        of the decision it now sees works normally."""
+        box6 = self.box_id(self.current, "6")
+        box7 = self.box_id(self.current, "7")
+        self.decide(self.job, box6, kind="cell", target_cell="100|0|200|100")
+        self.decide(self.job, box7, kind="exclude")
+        stale_token = self.decision_token(self.job, box7)
+        self.decide(self.job, box7, kind="exclude")
+        new_token = self.decision_token(self.job, box7)
+
+        conflict = self.undo(self.job, box7, stale_token)
+        self.assertEqual(conflict.status_code, 409)
+        response = self.undo(self.job, box7, new_token)
+        self.assertEqual(response.status_code, 200)
+        item = next(entry for entry in response.get_json()["boxes"]
+                    if entry["box_id"] == box7)
+        self.assertEqual(item["status"], "pending")
+        self.assertIsNone(self.decision_token(self.job, box7))
+
+    def test_repeated_undo_after_clear_is_idempotent(self):
+        """Once undone and not re-decided, retrying the same undo must not
+        change the result."""
+        box = self.box_id(self.current, "7")
+        self.decide(self.job, box, kind="exclude")
+        token = self.decision_token(self.job, box)
+        first = self.undo(self.job, box, token)
+        self.assertEqual(first.status_code, 200)
+        second = self.undo(self.job, box, token)
+        self.assertEqual(second.status_code, 200)
+        data = second.get_json()
+        item = next(entry for entry in data["boxes"] if entry["box_id"] == box)
+        self.assertEqual(item["status"], "pending")
+        self.assertIsNone(self.decision_token(self.job, box))
+        self.assertTrue(data["notice"])
+
+    def test_rewriting_same_content_mints_new_token(self):
+        box = self.box_id(self.current, "6")
+        cell = "100|0|200|100"
+        self.decide(self.job, box, kind="cell", target_cell=cell)
+        first = self.decision_token(self.job, box)
+        self.decide(self.job, box, kind="cell", target_cell=cell)
+        second = self.decision_token(self.job, box)
+        self.assertNotEqual(first, second)
+
+    def test_undo_still_works_after_line_edit(self):
+        """A line change that does not replace the decision keeps its token,
+        so the decision seen by the window remains undoable."""
+        box = self.box_id(self.current, "6")
+        self.decide(self.job, box, kind="cell", target_cell="100|0|200|100")
+        token = self.decision_token(self.job, box)
+        # Move an unrelated bottom border; the decision stays assigned_manual.
+        self.set_lines(self.job, [0, 100, 260], [0, 100, 200, 300])
+        self.assertEqual(self.decision_token(self.job, box), token)
+        response = self.undo(self.job, box, token)
+        self.assertEqual(response.status_code, 200)
+        item = next(entry for entry in response.get_json()["boxes"]
+                    if entry["box_id"] == box)
+        self.assertEqual(item["status"], "pending")
+
+    def test_undo_stale_decision_after_line_edit(self):
+        """A decision pushed to 待重新确认 by a line edit is still undoable."""
+        box = self.box_id(self.current, "6")
+        self.decide(self.job, box, kind="cell", target_cell="100|0|200|100")
+        token = self.decision_token(self.job, box)
+        self.set_lines(self.job, [0, 100, 200], [0, 95, 200, 300])
+        item = next(entry for entry in self.state(self.job)["boxes"]
+                    if entry["box_id"] == box)
+        self.assertEqual(item["status"], "stale")
+        response = self.undo(self.job, box, token)
+        self.assertEqual(response.status_code, 200)
+        item = next(entry for entry in response.get_json()["boxes"]
+                    if entry["box_id"] == box)
+        self.assertEqual(item["status"], "pending")
+
+    def test_other_box_decisions_keep_earlier_token_undoable(self):
+        """Deciding box 7 must not replace the decision already on box 6."""
+        box6 = self.box_id(self.current, "6")
+        box7 = self.box_id(self.current, "7")
+        self.decide(self.job, box6, kind="cell", target_cell="100|0|200|100")
+        token6 = self.decision_token(self.job, box6)
+        self.decide(self.job, box7, kind="exclude")
+        self.assertEqual(self.decision_token(self.job, box6), token6)
+        response = self.undo(self.job, box6, token6)
+        self.assertEqual(response.status_code, 200)
+        item = next(entry for entry in response.get_json()["boxes"]
+                    if entry["box_id"] == box6)
+        self.assertEqual(item["status"], "pending")
+        # Box 7's separate decision is untouched.
+        item7 = next(entry for entry in response.get_json()["boxes"]
+                     if entry["box_id"] == box7)
+        self.assertEqual(item7["status"], "excluded")
+
+    def test_undo_unknown_box_404(self):
+        response = self.undo(self.job, 99999, "whatever")
+        self.assertEqual(response.status_code, 404)
+
+    def test_undo_unknown_box_token_param_also_accepted(self):
+        box = self.box_id(self.current, "7")
+        self.decide(self.job, box, kind="exclude")
+        token = self.decision_token(self.job, box)
+        response = self.client.delete(
+            f"/api/jobs/{self.job}/decisions/{box}?token={token}")
+        self.assertEqual(response.status_code, 200)
+        self.assertIsNone(self.decision_token(self.job, box))
 
 
 class ExportTests(AppTestCase):
@@ -267,6 +447,61 @@ class JobManagementTests(AppTestCase):
         data = response.get_json()
         self.assertEqual(len(data["vertical"]), 4)
         self.assertGreaterEqual(len(data["horizontal"]), 2)
+
+
+class LegacyDatabaseTests(AppTestCase):
+    """Decisions written before optimistic undo existed must stay undoable."""
+
+    def test_old_decisions_get_tokens_and_remain_undoable(self):
+        import sqlite3
+        job_id = self.upload_and_get_job()
+        self.set_lines(job_id, [0, 100, 200], [0, 100, 200, 300])
+        box = self.box_id(self.state(job_id), "7")
+        self.decide(job_id, box, kind="exclude")
+
+        # Rewind just the decisions table to the old shape (no token column).
+        with sqlite3.connect(self.db_path) as raw:
+            raw.execute("ALTER TABLE decisions RENAME TO decisions_old")
+            raw.execute(
+                "CREATE TABLE decisions ("
+                " job_id INTEGER NOT NULL, box_id INTEGER NOT NULL,"
+                " kind TEXT NOT NULL, target_cell TEXT NOT NULL DEFAULT '',"
+                " overlap_cells TEXT NOT NULL DEFAULT '[]',"
+                " created_at TEXT NOT NULL DEFAULT"
+                " (strftime('%Y-%m-%dT%H:%M:%fZ','now')),"
+                " PRIMARY KEY (job_id, box_id))")
+            raw.execute(
+                "INSERT INTO decisions"
+                " (job_id, box_id, kind, target_cell, overlap_cells, created_at)"
+                " SELECT job_id, box_id, kind, target_cell, overlap_cells, created_at"
+                " FROM decisions_old")
+            raw.execute("DROP TABLE decisions_old")
+            raw.commit()
+
+        # Re-opening the app runs the migration and backfills stable tokens.
+        app = create_app({
+            "TESTING": True,
+            "DATABASE": self.db_path,
+            "SECRET_KEY": "test",
+        })
+        client = app.test_client()
+        import sqlite3
+        with sqlite3.connect(self.db_path) as check:
+            token = check.execute(
+                "SELECT token FROM decisions WHERE job_id = ? AND box_id = ?",
+                (job_id, box)).fetchone()[0]
+        self.assertTrue(token)
+
+        # The backfilled decision still excludes the box and can be undone.
+        state = client.get(f"/api/jobs/{job_id}").get_json()
+        item = next(entry for entry in state["boxes"] if entry["box_id"] == box)
+        self.assertEqual(item["status"], "excluded")
+        response = client.delete(
+            f"/api/jobs/{job_id}/decisions/{box}", json={"token": token})
+        self.assertEqual(response.status_code, 200)
+        item = next(entry for entry in response.get_json()["boxes"]
+                    if entry["box_id"] == box)
+        self.assertEqual(item["status"], "pending")
 
 
 if __name__ == "__main__":

@@ -230,15 +230,21 @@ def create_app(config=None):
             return jsonify({"ok": False, "error": "文字框不存在"}), 404
         state = job_state(job_id)
         if not state["grid_valid"]:
-            return jsonify({"ok": False, "error": state["invalid"], "details": []}), 409
+            return jsonify(_json_state(
+                state, error=state["invalid"],
+                notice="格线无效，人工决定未保存，请先修正格线")), 409
         grid = layout.Grid(state["horizontal"], state["vertical"])
         item = next(entry for entry in state["boxes"] if entry["box_id"] == box["id"])
-        if item["status"] not in ("pending", "stale"):
-            return jsonify({
-                "ok": False,
-                "error": "该文字框已完整落在一格内，无需人工归位",
-                "details": [],
-            }), 409
+        # A box awaiting a human choice can always be decided.  A box that
+        # already carries a decision may be re-decided (e.g. from another
+        # window, or after it went stale): the new write replaces the old one
+        # and gets a fresh token.  Only a box unambiguously auto-placed with
+        # no decision on record is off-limits.
+        if item["status"] not in ("pending", "stale") and not item["decision"]:
+            return jsonify(_json_state(
+                state,
+                error="该文字框已完整落在一格内，无需人工归位",
+                notice="该文字框已完整落在一格内，无需人工归位")), 409
         try:
             decision = layout.make_decision(
                 grid, item, payload.get("kind"), payload.get("target_cell")
@@ -251,9 +257,45 @@ def create_app(config=None):
 
     @app.delete("/api/jobs/<int:job_id>/decisions/<int:box_id>")
     def api_clear_decision(job_id, box_id):
+        """Undo one concrete decision write, identified by the token the
+        calling window saw.
+
+        A bare DELETE without a token is refused: the page always holds the
+        token of the decision it renders, so accepting an unlabelled undo would
+        reintroduce the cross-window deletion bug.
+        """
         load_job_or_404(job_id)
-        db.clear_decision(get_db(), job_id, box_id)
-        return jsonify(_json_state(job_state(job_id)))
+        boxes = db.get_boxes(get_db(), job_id)
+        if not any(item["id"] == box_id for item in boxes):
+            return jsonify({"ok": False, "error": "文字框不存在"}), 404
+        payload = request.get_json(silent=True) or {}
+        token = payload.get("token") or request.args.get("token") or ""
+        if not isinstance(token, str) or not token:
+            return jsonify({
+                "ok": False,
+                "error": "缺少决定标识，请刷新页面后重试",
+                "details": [],
+            }), 400
+
+        result = db.clear_decision_if_token(get_db(), job_id, box_id, token)
+        state = job_state(job_id)
+        if result == "cleared":
+            return jsonify(_json_state(state))
+        if result == "conflict":
+            # Another window already replaced the decision the caller saw.
+            # Keep the newer write and hand back the saved state so the page
+            # can reconcile, even if the new content looks identical.
+            return jsonify(_json_state(
+                state,
+                error="该人工决定已被其他窗口的新决定替换，旧撤销未执行",
+                notice="该人工决定已被新决定替换，旧撤销未保留；请核对当前的归位结果。",
+            )), 409
+        # The decision was already undone (possibly by this very window) and
+        # nothing has been re-decided since: the saved state is unchanged.
+        return jsonify(_json_state(
+            state,
+            notice="该人工决定此前已撤销，无需重复操作。",
+        ))
 
     # ------------------------------------------------------------------
     # Export
@@ -298,10 +340,10 @@ def create_app(config=None):
     return app
 
 
-def _json_state(state):
+def _json_state(state, error=None, notice=None):
     job = state["job"]
-    return {
-        "ok": True,
+    payload = {
+        "ok": not bool(error),
         "job": {"id": job["id"], "filename": job["filename"]},
         "boxes": state["boxes"],
         "horizontal": state["horizontal"],
@@ -313,7 +355,12 @@ def _json_state(state):
         "status_counts": state["status_counts"],
         "can_export": state["can_export"],
         "cells": state["cells"],
+        "notice": notice,
     }
+    if error is not None:
+        payload["error"] = error
+        payload.setdefault("details", [])
+    return payload
 
 
 def _quote_filename(name):

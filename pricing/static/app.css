@@ -88,6 +88,7 @@ button.danger.ghost { background: transparent; }
 .notice { padding: 10px 12px; border-radius: 8px; font-size: 14px; }
 .notice.warn { background: #fbf0d9; color: #7a5200; }
 .notice.bad { background: #f9e1de; color: #8a2a1c; }
+.notice.info { background: #e3edf8; color: #1f4f86; }
 .error { color: var(--pending); font-size: 14px; }
 
 .statusline { display: flex; justify-content: space-between; gap: 16px; align-items: flex-start; flex-wrap: wrap; }
